@@ -37,6 +37,7 @@ typedef void (*apple_aop_report_fn)(void *cookie, u16 subtype, const void *data,
 int apple_aop_listen(const struct apple_aop_service *service,
 		     apple_aop_report_fn report, void *cookie);
 void apple_aop_unlisten(const struct apple_aop_service *service);
+void apple_aop_set_wakeup(const struct apple_aop_service *service, bool enable);
 
 /*
  * Send a notification to a service and wait for its reply. Returns the

@@ -44,6 +44,7 @@
 #include <linux/soc/apple/aop.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/string_helpers.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -370,6 +371,9 @@ struct apple_aop {
 	bool removing;
 
 	bool ap_idle;
+	bool suspended;
+	u8 wakeup_ep;
+	u32 wakeup_channel;
 };
 
 static bool apple_aop_is_started(struct apple_aop *aop)
@@ -1361,12 +1365,88 @@ static void apple_aop_crashed(void *cookie, const void *crashlog, size_t crashlo
 	dev_err(aop->dev, "firmware crashed\n");
 }
 
+static bool apple_aop_recv_message_early(void *cookie, u8 endpoint, u64 msg)
+{
+	struct apple_aop *aop = cookie;
+	struct apple_aop_ep *ep;
+	struct afk_ring *ring;
+	size_t base, rptr, wptr;
+	unsigned int budget;
+
+	if (!READ_ONCE(aop->suspended))
+		return false;
+	if (!READ_ONCE(aop->wakeup_ep) || endpoint != READ_ONCE(aop->wakeup_ep))
+		return false;
+	if (FIELD_GET(AFK_MSG_OPCODE, msg) != AFK_OPC_RECV)
+		return false;
+
+	ep = apple_aop_ep(aop, endpoint);
+	if (!ep || !ep->rx.valid || !ep->buf)
+		return false;
+	ring = &ep->rx;
+	base = ring->offset + 3 * ring->block;
+	rptr = apple_aop_ring_read(ep, ring, 1);
+	wptr = apple_aop_ring_read(ep, ring, 2);
+	dma_rmb();
+
+	for (budget = 0; budget < 32 && rptr != wptr; budget++) {
+		struct afk_qe_header qe;
+		struct epic_header hdr;
+		size_t len;
+
+		if (rptr >= ring->size || wptr >= ring->size || rptr % ring->block)
+			break;
+		memcpy(&qe, ep->buf + base + rptr, sizeof(qe));
+		len = le32_to_cpu(qe.size);
+		if (len > ring->size - rptr - sizeof(qe)) {
+			rptr = 0;
+			memcpy(&qe, ep->buf + base, sizeof(qe));
+			len = le32_to_cpu(qe.size);
+		}
+		if ((le32_to_cpu(qe.magic) != AFK_QE_MAGIC_IOP &&
+		     le32_to_cpu(qe.magic) != AFK_QE_MAGIC_AOP) ||
+		    len > ring->size - rptr - sizeof(qe))
+			break;
+
+		if (le32_to_cpu(qe.channel) == READ_ONCE(aop->wakeup_channel) &&
+		    len >= sizeof(hdr) + 2) {
+			const u8 *payload = ep->buf + base + rptr + sizeof(qe) + sizeof(hdr);
+
+			memcpy(&hdr, ep->buf + base + rptr + sizeof(qe), sizeof(hdr));
+			if (hdr.category == EPIC_CATEGORY_REPORT &&
+			    le16_to_cpu(hdr.subtype) == 0xc4 && payload[1]) {
+				pm_wakeup_hard_event(aop->dev);
+				pm_system_wakeup();
+				break;
+			}
+		}
+		rptr = ALIGN(rptr + sizeof(qe) + len, ring->block) % ring->size;
+	}
+	return false;
+}
+
 static const struct apple_rtkit_ops apple_aop_rtkit_ops = {
 	.crashed = apple_aop_crashed,
 	.recv_message = apple_aop_recv_message,
+	.recv_message_early = apple_aop_recv_message_early,
 };
 
 /* Service API */
+
+void apple_aop_set_wakeup(const struct apple_aop_service *service, bool enable)
+{
+	struct apple_aop *aop = service->aop;
+
+	if (enable) {
+		WRITE_ONCE(aop->wakeup_channel, service->channel);
+		WRITE_ONCE(aop->wakeup_ep, service->endpoint);
+		device_init_wakeup(aop->dev, true);
+	} else if (READ_ONCE(aop->wakeup_ep) == service->endpoint &&
+		   READ_ONCE(aop->wakeup_channel) == service->channel) {
+		WRITE_ONCE(aop->wakeup_ep, 0);
+	}
+}
+EXPORT_SYMBOL_GPL(apple_aop_set_wakeup);
 
 int apple_aop_listen(const struct apple_aop_service *service, apple_aop_report_fn report,
 		     void *cookie)
@@ -2142,8 +2222,12 @@ static int apple_aop_suspend(struct device *dev)
 	struct apple_aop *aop = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!aop || !aop->hw->ap_sleep || aop->removing ||
-	    apple_rtkit_is_crashed(aop->rtk))
+	if (!aop || aop->removing || apple_rtkit_is_crashed(aop->rtk))
+		return 0;
+
+	WRITE_ONCE(aop->suspended, true);
+
+	if (!aop->hw->ap_sleep)
 		return 0;
 
 	for (i = 0; i < AFK_ENDPOINT_COUNT; i++) {
@@ -2172,8 +2256,12 @@ static int apple_aop_resume(struct device *dev)
 	struct apple_aop *aop = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!aop || !aop->hw->ap_sleep || aop->removing ||
-	    apple_rtkit_is_crashed(aop->rtk))
+	if (!aop || aop->removing || apple_rtkit_is_crashed(aop->rtk))
+		return 0;
+
+	WRITE_ONCE(aop->suspended, false);
+
+	if (!aop->hw->ap_sleep)
 		return 0;
 
 	if (aop->ap_idle) {

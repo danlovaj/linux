@@ -85,7 +85,10 @@ static int apple_aop_button_slot(const struct apple_aop_service *service, u32 st
 
 static void apple_aop_button_unlisten(void *data)
 {
-	apple_aop_unlisten(data);
+	const struct apple_aop_service *service = data;
+
+	apple_aop_set_wakeup(service, false);
+	apple_aop_unlisten(service);
 }
 
 static int apple_aop_button_probe(struct platform_device *pdev)
@@ -114,6 +117,7 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 	ret = apple_aop_listen(service, apple_aop_button_report, input);
 	if (ret)
 		return ret;
+	apple_aop_set_wakeup(service, true);
 	ret = devm_add_action_or_reset(dev, apple_aop_button_unlisten, (void *)service);
 	if (ret)
 		return ret;
