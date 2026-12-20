@@ -42,7 +42,9 @@
 #define AOP_BUTTON_CLICKED		1
 #define AOP_BUTTON_MIN_LEN		2
 
+#define AOP_BUTTON_MAGGIE_READY		0x26
 #define AOP_BUTTON_PROP_CLICK_SLOT	0xd8
+#define AOP_BUTTON_PROP_GLOBAL		0xda
 #define AOP_BUTTON_SPEEDS		3
 #define AOP_BUTTON_NO_ASSET		0xffffffff
 
@@ -131,10 +133,23 @@ static int apple_aop_button_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (of_device_is_compatible(dev->of_node, "apple,t8010-aop-button")) {
+		const __le32 global[2] = { cpu_to_le32(1), 0 };
+		struct { __le32 rc; u8 ready; } __packed req = { .ready = 1 };
+		u32 status = 0;
+
+		apple_aop_set_property(service, AOP_BUTTON_PROP_GLOBAL, global, sizeof(global));
+		ret = apple_aop_call_status(service, AOP_BUTTON_MAGGIE_READY,
+					    &req, sizeof(req), NULL, 0, &status);
+		if (ret || status)
+			dev_warn(dev, "maggie_ready: ret=%d status=0x%08x\n", ret, status);
+	}
+
 	return 0;
 }
 
 static const struct of_device_id apple_aop_button_of_match[] = {
+	{ .compatible = "apple,t8010-aop-button" },
 	{ .compatible = "apple,t8015-aop-button" },
 	{ }
 };
@@ -174,6 +189,7 @@ static int apple_aop_mesa_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_aop_mesa_of_match[] = {
+	{ .compatible = "apple,t8010-aop-mesa" },
 	{ .compatible = "apple,t8015-aop-mesa" },
 	{ }
 };
@@ -222,6 +238,7 @@ static int apple_aop_turtle_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_aop_turtle_of_match[] = {
+	{ .compatible = "apple,t8010-aop-turtle" },
 	{ .compatible = "apple,t8015-aop-turtle" },
 	{ }
 };
